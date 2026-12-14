@@ -220,50 +220,13 @@ pub fn validate_params(params: &[ParamSpec], args: &Map<String, Value>) -> Vec<S
             continue;
         }
 
-        let type_ok = match value {
-            Value::String(_) => param.schema.get("type").and_then(Value::as_str) == Some("string")
-                || param.schema.get("anyOf").is_some()
-                || param
-                    .schema
-                    .get("anyOf")
-                    .and_then(Value::as_array)
-                    .map(|variants| variants.iter().any(|variant| variant.get("type").and_then(Value::as_str) == Some("string")))
-                    .unwrap_or(false),
-            Value::Bool(_) => param.schema.get("type").and_then(Value::as_str) == Some("boolean"),
-            Value::Number(number) => {
-                if number.is_i64() {
-                    param.schema.get("type").and_then(Value::as_str) == Some("integer")
-                        || param.schema.get("type").and_then(Value::as_str) == Some("number")
-                } else {
-                    param.schema.get("type").and_then(Value::as_str) == Some("number")
-                }
-            }
-            Value::Array(items) => {
-                let is_array = param.schema.get("type").and_then(Value::as_str) == Some("array");
-                if is_array {
-                    if let Some(item_type) = param
-                        .schema
-                        .get("items")
-                        .and_then(|items| items.get("type"))
-                        .and_then(Value::as_str)
-                    {
-                        items.iter().all(|item| match item_type {
-                            "integer" => item.is_i64(),
-                            "string" => item.is_string(),
-                            _ => true,
-                        })
-                    } else {
-                        true
-                    }
-                } else {
-                    false
-                }
-            }
-            Value::Object(_) => param.schema.get("type").and_then(Value::as_str) == Some("object"),
-            Value::Null => true,
-        };
+        let variants = non_null_variants(&param.schema);
+        let matching_variants: Vec<&Value> = variants
+            .into_iter()
+            .filter(|variant| matches_type(variant, value))
+            .collect();
 
-        if !type_ok {
+        if matching_variants.is_empty() {
             errors.push(format!(
                 "{}:Input should be a valid {}",
                 param.name,
@@ -273,11 +236,19 @@ pub fn validate_params(params: &[ParamSpec], args: &Map<String, Value>) -> Vec<S
         }
 
         // Enum membership.
-        if let Some(allowed) = param.schema.get("enum").and_then(Value::as_array) {
-            if let Some(text) = value.as_str() {
-                if !allowed.iter().any(|item| item.as_str() == Some(text)) {
-                    errors.push(format!("{}:Input should be a valid enum value", param.name));
+        if let Some(text) = value.as_str() {
+            let enum_ok = matching_variants.iter().any(|variant| {
+                match variant
+                    .get("enum")
+                    .or_else(|| param.schema.get("enum"))
+                    .and_then(Value::as_array)
+                {
+                    Some(allowed) => allowed.iter().any(|item| item.as_str() == Some(text)),
+                    None => true,
                 }
+            });
+            if !enum_ok {
+                errors.push(format!("{}:Input should be a valid enum value", param.name));
             }
         }
     }
@@ -285,15 +256,90 @@ pub fn validate_params(params: &[ParamSpec], args: &Map<String, Value>) -> Vec<S
     errors
 }
 
-fn type_name(schema: &Value) -> &'static str {
-    match schema.get("type").and_then(Value::as_str) {
-        Some("integer") => "integer",
-        Some("number") => "number",
-        Some("boolean") => "boolean",
-        Some("array") => "list",
-        Some("object") => "dict",
-        _ => "string",
+fn non_null_variants(schema: &Value) -> Vec<&Value> {
+    if let Some(variants) = schema.get("anyOf").and_then(Value::as_array) {
+        variants
+            .iter()
+            .filter(|variant| variant.get("type").and_then(Value::as_str) != Some("null"))
+            .collect()
+    } else {
+        vec![schema]
     }
+}
+
+fn matches_type(schema: &Value, value: &Value) -> bool {
+    let expected = schema.get("type").and_then(Value::as_str);
+    match value {
+        Value::String(_) => expected == Some("string"),
+        Value::Bool(_) => expected == Some("boolean"),
+        Value::Number(number) => match expected {
+            Some("integer") => number.is_i64(),
+            Some("number") => true,
+            _ => false,
+        },
+        Value::Array(items) => {
+            if expected != Some("array") {
+                return false;
+            }
+            if let Some(item_type) = schema
+                .get("items")
+                .and_then(|items| items.get("type"))
+                .and_then(Value::as_str)
+            {
+                items.iter().all(|item| match item_type {
+                    "integer" => item.is_i64(),
+                    "number" => item.is_number(),
+                    "string" => item.is_string(),
+                    "boolean" => item.is_boolean(),
+                    "object" => item.is_object(),
+                    "array" => {
+                        if !item.is_array() {
+                            false
+                        } else {
+                            let nested_type = schema
+                                .get("items")
+                                .and_then(|items| items.get("items"))
+                                .and_then(|nested| nested.get("type"))
+                                .and_then(Value::as_str);
+                            match nested_type {
+                                Some("integer") => item.as_array().is_some_and(|children| {
+                                    children.iter().all(|child| child.is_i64())
+                                }),
+                                Some("number") => item.as_array().is_some_and(|children| {
+                                    children.iter().all(|child| child.is_number())
+                                }),
+                                _ => true,
+                            }
+                        }
+                    }
+                    _ => true,
+                })
+            } else {
+                true
+            }
+        }
+        Value::Object(_) => expected == Some("object"),
+        Value::Null => true,
+    }
+}
+
+fn type_name(schema: &Value) -> &'static str {
+    if let Some(ty) = schema.get("type").and_then(Value::as_str) {
+        return match ty {
+            "integer" => "integer",
+            "number" => "number",
+            "boolean" => "boolean",
+            "array" => "list",
+            "object" => "dict",
+            _ => "string",
+        };
+    }
+    if schema.get("anyOf").is_some_and(Value::is_array) {
+        if let Some(variant) = non_null_variants(schema).into_iter().next() {
+            return type_name(variant);
+        }
+    }
+    "string"
 }
 
 #[cfg(test)]
@@ -368,5 +414,123 @@ mod tests {
         args.insert("button".to_string(), json!("right"));
         args.insert("clicks".to_string(), json!(2));
         assert!(validate_params(&specs, &args).is_empty());
+    }
+
+    #[test]
+    fn untyped_parameters_report_the_fallback_label() {
+        for schema in [json!({}), json!({"anyOf": [{"type": "null"}, {}]})] {
+            let specs = [ParamSpec::with_schema("value", "", schema, true)];
+            let args = Map::from_iter([("value".to_string(), json!(42))]);
+            assert_eq!(
+                validate_params(&specs, &args),
+                vec!["value:Input should be a valid string".to_string()]
+            );
+        }
+    }
+
+    #[test]
+    fn nested_coordinate_arrays_validate_their_pairs() {
+        let specs = [ParamSpec::array_of_arrays(
+            "elements",
+            "coordinate pairs",
+            json!({"type": "integer"}),
+        )];
+
+        let valid = Map::from_iter([(
+            "elements".to_string(),
+            json!([[640, 360], [800, 400]]),
+        )]);
+        assert!(validate_params(&specs, &valid).is_empty());
+
+        let malformed = Map::from_iter([(
+            "elements".to_string(),
+            json!([[640, 360], [100, "oops"]]),
+        )]);
+        assert_eq!(
+            validate_params(&specs, &malformed),
+            vec!["elements:Input should be a valid list".to_string()]
+        );
+    }
+
+    #[test]
+    fn nullable_integer_validation() {
+        let specs = vec![ParamSpec::nullable(
+            "line_number",
+            "line number",
+            json!({ "type": "integer" }),
+        )];
+
+        let mut valid_int = Map::new();
+        valid_int.insert("line_number".to_string(), json!(42));
+        assert!(validate_params(&specs, &valid_int).is_empty());
+
+        let mut valid_null = Map::new();
+        valid_null.insert("line_number".to_string(), Value::Null);
+        assert!(validate_params(&specs, &valid_null).is_empty());
+
+        let mut bad_string = Map::new();
+        bad_string.insert("line_number".to_string(), json!("42"));
+        assert_eq!(
+            validate_params(&specs, &bad_string),
+            vec!["line_number:Input should be a valid integer".to_string()]
+        );
+    }
+
+    #[test]
+    fn nullable_int_array_validation() {
+        let specs = vec![ParamSpec::nullable(
+            "loc",
+            "coordinates",
+            json!({ "type": "array", "items": { "type": "integer" } }),
+        )];
+
+        let mut valid_array = Map::new();
+        valid_array.insert("loc".to_string(), json!([0, 0]));
+        assert!(validate_params(&specs, &valid_array).is_empty());
+
+        let mut bad_string = Map::new();
+        bad_string.insert("loc".to_string(), json!("0,0"));
+        assert_eq!(
+            validate_params(&specs, &bad_string),
+            vec!["loc:Input should be a valid list".to_string()]
+        );
+
+        let mut bad_float_array = Map::new();
+        bad_float_array.insert("loc".to_string(), json!([1.5, 2]));
+        assert_eq!(
+            validate_params(&specs, &bad_float_array),
+            vec!["loc:Input should be a valid list".to_string()]
+        );
+    }
+
+    #[test]
+    fn nullable_enum_validation() {
+        let specs = vec![ParamSpec::nullable(
+            "operation",
+            "update strategy",
+            json!({ "type": "string", "enum": ["replace", "insert"] }),
+        )];
+
+        let mut valid_enum = Map::new();
+        valid_enum.insert("operation".to_string(), json!("replace"));
+        assert!(validate_params(&specs, &valid_enum).is_empty());
+
+        let mut valid_null = Map::new();
+        valid_null.insert("operation".to_string(), Value::Null);
+        assert!(validate_params(&specs, &valid_null).is_empty());
+
+        let mut invalid_enum = Map::new();
+        invalid_enum.insert("operation".to_string(), json!("append"));
+        assert_eq!(
+            validate_params(&specs, &invalid_enum),
+            vec!["operation:Input should be a valid enum value".to_string()]
+        );
+
+        let mut wrong_type = Map::new();
+        wrong_type.insert("operation".to_string(), json!(123));
+        assert_eq!(
+            validate_params(&specs, &wrong_type),
+            vec!["operation:Input should be a valid string".to_string()]
+        );
     }
 }

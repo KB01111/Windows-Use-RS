@@ -83,12 +83,12 @@ Rust crate. The comparison reports **no differences** for:
 - HTML→Markdown conversion (`===` h1 underlines, `*`/`+` list markers, hard breaks)
 - prompt templating, markdown stripping, tool-name formatting, loop-guard warnings
 
-Regenerate and re-check at any time:
+Regenerate and re-check at any time, from the repository root:
 
 ```powershell
-.\.refenv\Scripts\python.exe parity_regen.py      # Python side → parity_python.json
-cargo run --bin dump_parity -- parity_rust.json    # Rust side
-.\.refenv\Scripts\python.exe parity_compare.py     # diff
+.\.refenv\Scripts\python.exe tools\parity\parity_regen.py        # Python side → parity_python.json
+cargo run --manifest-path rust/windows-use/Cargo.toml --bin dump_parity -- parity_rust.json  # Rust side → parity_rust.json
+.\.refenv\Scripts\python.exe tools\parity\parity_compare.py      # diff
 ```
 
 ## Tests
@@ -102,9 +102,8 @@ fuzzy matching against captured fuzzywuzzy values, SendKeys sequences against a 
 Python parser, markdownify output, message conversion for every provider, provider construction
 without network access, Fernet round-trips, and the CLI surface.
 
-`src/bin/e2e_check.rs` runs the whole agent against the live desktop with a scripted LLM: it
-captures real windows and elements, builds both prompts, validates a tool call, and completes an
-agent turn.
+`src/bin/dump_parity.rs` is the standalone binary used to dump deterministic Rust outputs for
+comparison against the Python original (see [Behavioural parity](#behavioural-parity) above).
 
 ## Feature coverage
 

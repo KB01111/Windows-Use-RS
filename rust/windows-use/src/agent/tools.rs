@@ -1,6 +1,5 @@
 //! Agent tool implementations, mirroring `windows_use/agent/tools/service.py`.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
@@ -613,6 +612,41 @@ fn truncate_output(content: String) -> String {
     }
 }
 
+async fn scrape_url(url: &str) -> Result<String, String> {
+    let response = reqwest::get(url).await.map_err(|error| error.to_string())?;
+    let html = response.text().await.map_err(|error| error.to_string())?;
+    Ok(crate::markdown::html_to_markdown(&html))
+}
+
+/// Drives an async tool future to completion without panicking inside an
+/// existing Tokio runtime.
+fn block_on_async<F, T>(future: F) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>> + Send,
+    T: Send,
+{
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|error| error.to_string())?;
+                    runtime.block_on(future)
+                })
+                .join()
+                .map_err(|_| "async tool call panicked".to_string())?
+        });
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    runtime.block_on(future)
+}
+
 /// Executes one tool, returning output or an error message.
 pub fn execute_tool(
     kind: ToolKind,
@@ -654,6 +688,9 @@ pub fn execute_tool(
             let button = string_arg(args, "button").unwrap_or_else(|| "left".to_string());
             let clicks = int_arg(args, "clicks", 1).max(0) as u32;
             desktop.click((x, y), &button, clicks);
+            if clicks == 0 {
+                return Ok(format!("Hovered at ({x},{y})."));
+            }
             let label = match clicks {
                 1 => "Single",
                 2 => "Double",
@@ -763,22 +800,16 @@ pub fn execute_tool(
             let tree_state = state.tree_state.as_ref().ok_or("No tree state available")?;
 
             let Some(dom_node) = &tree_state.dom_node else {
-                // Blocking scrape via a short-lived runtime keeps the sync tool path.
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|error| error.to_string())?;
-                let content = runtime
-                    .block_on(desktop.scrape(&url))
-                    .map_err(|error| error.to_string())?;
+                let content = block_on_async(scrape_url(&url))?;
                 return Ok(format!("URL:{url}\nContent:\n{content}"));
             };
 
-            let vertical = dom_node
+            let raw_vertical = dom_node
                 .metadata
                 .get("vertical_scroll_percent")
                 .and_then(Value::as_f64)
-                .unwrap_or(0.0);
+                .unwrap_or(dom_node.vertical_scroll_percent);
+            let vertical = if raw_vertical < 0.0 { 0.0 } else { raw_vertical };
             let content = tree_state
                 .dom_informative_nodes
                 .iter()
@@ -788,14 +819,14 @@ pub fn execute_tool(
             let header = if vertical <= 0.0 {
                 "[Reached top]".to_string()
             } else {
-                format!("[Scroll up ({:.2}%) to see more content]", vertical * 100.0)
+                format!("[Scroll up ({vertical:.2}%) to see more content]")
             };
-            let footer = if vertical >= 100.0 {
+            let footer = if !dom_node.vertical_scrollable || vertical >= 100.0 {
                 "[Reached bottom]".to_string()
             } else {
                 format!(
                     "[Scroll down ({:.2}%) to see more content]",
-                    (1.0 - vertical) * 100.0
+                    100.0 - vertical
                 )
             };
             Ok(format!("URL:{url}\nContent:\n{header}\n{content}\n{footer}"))
@@ -1014,7 +1045,15 @@ fn execute_memory(args: &Map<String, Value>) -> Result<String, String> {
                     } else {
                         format!("{content}\n")
                     };
-                    lines.insert(line_number as usize, insert);
+                    let index = line_number as usize;
+                    if index > 0 {
+                        if let Some(previous) = lines.get_mut(index - 1) {
+                            if !previous.is_empty() && !previous.ends_with('\n') {
+                                previous.push('\n');
+                            }
+                        }
+                    }
+                    lines.insert(index, insert);
                     std::fs::write(&file_path, lines.concat()).map_err(|error| error.to_string())?;
                     Ok(format!("{name} updated: inserted content at line {line_number}."))
                 }
@@ -1148,7 +1187,6 @@ fn execute_file(args: &Map<String, Value>) -> Result<String, String> {
             });
 
             let mut lines = Vec::new();
-            let mut table: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for entry in entries {
                 let Ok(metadata) = entry.metadata() else {
                     lines.push(format!("?  {:>19}  {:>10}  {}", "?", "?", entry.display()));
@@ -1172,7 +1210,6 @@ fn execute_file(args: &Map<String, Value>) -> Result<String, String> {
                     "{kind}  {modified}  {:>10}  {name}",
                     format_size(size)
                 ));
-                table.insert(name, vec![kind.to_string()]);
             }
             let header = format!("{:<4} {:<17} {:>10}  Name", "Type", "Modified", "Size");
             Ok(format!(
@@ -1302,5 +1339,117 @@ mod tests {
             ]
         );
         assert_eq!(EXPERIMENTAL_TOOLS.len(), 4);
+    }
+
+    #[test]
+    fn click_tool_zero_clicks_hovers() {
+        let mut desktop = Desktop::new(false, false, false).expect("desktop");
+        let (x, y) = crate::uia::get_cursor_pos();
+        let mut args = Map::new();
+        args.insert("loc".to_string(), json!([x, y]));
+        args.insert("clicks".to_string(), json!(0));
+        let output = execute_tool(ToolKind::Click, &args, Some(&mut desktop)).expect("hover");
+        assert_eq!(output, format!("Hovered at ({x},{y})."));
+    }
+
+    #[test]
+    fn scrape_tool_dom_node_scroll_percentages() {
+        use crate::desktop::views::DesktopState;
+        use crate::tree::views::{ScrollElementNode, TextElementNode, TreeState};
+
+        let mut desktop = Desktop::new(false, false, false).expect("desktop");
+        let mut args = Map::new();
+        args.insert("url".to_string(), json!("https://example.com"));
+
+        for (scrollable, percent, expected_header, expected_footer) in [
+            (false, 0.0, "[Reached top]", "[Reached bottom]"),
+            (
+                true,
+                0.0,
+                "[Reached top]",
+                "[Scroll down (100.00%) to see more content]",
+            ),
+            (
+                true,
+                50.0,
+                "[Scroll up (50.00%) to see more content]",
+                "[Scroll down (50.00%) to see more content]",
+            ),
+            (
+                true,
+                100.0,
+                "[Scroll up (100.00%) to see more content]",
+                "[Reached bottom]",
+            ),
+            (
+                true,
+                -5.0,
+                "[Reached top]",
+                "[Scroll down (100.00%) to see more content]",
+            ),
+        ] {
+            desktop.desktop_state = Some(DesktopState {
+                tree_state: Some(TreeState {
+                    dom_node: Some(ScrollElementNode {
+                        vertical_scrollable: scrollable,
+                        vertical_scroll_percent: percent,
+                        ..Default::default()
+                    }),
+                    dom_informative_nodes: vec![TextElementNode {
+                        text: "Page body".to_string(),
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+
+            let output = execute_tool(ToolKind::Scrape, &args, Some(&mut desktop)).expect("scrape");
+            assert_eq!(
+                output,
+                format!("URL:https://example.com\nContent:\n{expected_header}\nPage body\n{expected_footer}")
+            );
+        }
+    }
+
+    #[test]
+    fn scrape_tool_inside_tokio_runtime_does_not_panic() {
+        use std::io::{Read, Write};
+        use crate::desktop::views::DesktopState;
+        use crate::tree::views::TreeState;
+
+        let block_result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                let helper_value = block_on_async(async { Ok::<_, String>(42) }).expect("helper");
+                assert_eq!(helper_value, 42);
+
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+                let addr = listener.local_addr().expect("addr");
+                let server = std::thread::spawn(move || {
+                    if let Ok((mut stream, _)) = listener.accept() {
+                        let mut buf = [0u8; 512];
+                        let _ = stream.read(&mut buf);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\n<p>Scraped</p>",
+                        );
+                    }
+                });
+
+                let mut desktop = Desktop::new(false, false, false).expect("desktop");
+                desktop.desktop_state = Some(DesktopState {
+                    tree_state: Some(TreeState::default()),
+                    ..Default::default()
+                });
+                let mut args = Map::new();
+                args.insert("url".to_string(), json!(format!("http://{addr}/")));
+                let result = execute_tool(ToolKind::Scrape, &args, Some(&mut desktop));
+                let _ = server.join();
+                result
+            });
+
+        let output = block_result.expect("scrape inside runtime");
+        assert!(output.contains("Scraped"), "unexpected output: {output}");
     }
 }
