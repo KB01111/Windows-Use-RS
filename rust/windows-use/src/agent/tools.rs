@@ -821,7 +821,7 @@ pub fn execute_tool(
             } else {
                 format!("[Scroll up ({vertical:.2}%) to see more content]")
             };
-            let footer = if vertical >= 100.0 {
+            let footer = if !dom_node.vertical_scrollable || vertical >= 100.0 {
                 "[Reached bottom]".to_string()
             } else {
                 format!(
@@ -1353,23 +1353,28 @@ mod tests {
         let mut args = Map::new();
         args.insert("url".to_string(), json!("https://example.com"));
 
-        for (percent, expected_header, expected_footer) in [
+        for (scrollable, percent, expected_header, expected_footer) in [
+            (false, 0.0, "[Reached top]", "[Reached bottom]"),
             (
+                true,
                 0.0,
                 "[Reached top]",
                 "[Scroll down (100.00%) to see more content]",
             ),
             (
+                true,
                 50.0,
                 "[Scroll up (50.00%) to see more content]",
                 "[Scroll down (50.00%) to see more content]",
             ),
             (
+                true,
                 100.0,
                 "[Scroll up (100.00%) to see more content]",
                 "[Reached bottom]",
             ),
             (
+                true,
                 -5.0,
                 "[Reached top]",
                 "[Scroll down (100.00%) to see more content]",
@@ -1378,6 +1383,7 @@ mod tests {
             desktop.desktop_state = Some(DesktopState {
                 tree_state: Some(TreeState {
                     dom_node: Some(ScrollElementNode {
+                        vertical_scrollable: scrollable,
                         vertical_scroll_percent: percent,
                         ..Default::default()
                     }),

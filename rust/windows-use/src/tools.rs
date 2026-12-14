@@ -315,8 +315,10 @@ fn type_name(schema: &Value) -> &'static str {
             _ => "string",
         };
     }
-    if let Some(variant) = non_null_variants(schema).into_iter().next() {
-        return type_name(variant);
+    if schema.get("anyOf").is_some_and(Value::is_array) {
+        if let Some(variant) = non_null_variants(schema).into_iter().next() {
+            return type_name(variant);
+        }
     }
     "string"
 }
@@ -393,6 +395,18 @@ mod tests {
         args.insert("button".to_string(), json!("right"));
         args.insert("clicks".to_string(), json!(2));
         assert!(validate_params(&specs, &args).is_empty());
+    }
+
+    #[test]
+    fn untyped_parameters_report_the_fallback_label() {
+        for schema in [json!({}), json!({"anyOf": [{"type": "null"}, {}]})] {
+            let specs = [ParamSpec::with_schema("value", "", schema, true)];
+            let args = Map::from_iter([("value".to_string(), json!(42))]);
+            assert_eq!(
+                validate_params(&specs, &args),
+                vec!["value:Input should be a valid string".to_string()]
+            );
+        }
     }
 
     #[test]

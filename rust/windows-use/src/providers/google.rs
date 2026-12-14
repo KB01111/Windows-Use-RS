@@ -539,9 +539,7 @@ fn accumulate_google_chunk(state: &mut GoogleStreamState, chunk: Value) -> Vec<L
 
     let parts = response_parts(&chunk);
     for part in &parts {
-        if let Some(signature) = part_thought_signature(part) {
-            state.thinking_signature = Some(signature);
-        }
+        let part_signature = part_thought_signature(part);
 
         // Thinking parts stream before the answer.
         if part.get("thought").and_then(Value::as_bool).unwrap_or(false) {
@@ -567,8 +565,7 @@ fn accumulate_google_chunk(state: &mut GoogleStreamState, chunk: Value) -> Vec<L
             } else {
                 Some(state.thinking_parts.concat())
             };
-            let signature =
-                part_thought_signature(part).or_else(|| state.thinking_signature.clone());
+            let signature = part_signature.or_else(|| state.thinking_signature.take());
             let thinking = Thinking::from_parts(thinking_content, signature);
             events.push(
                 LLMStreamEvent::new(LLMStreamEventType::ToolCall)
@@ -588,6 +585,8 @@ fn accumulate_google_chunk(state: &mut GoogleStreamState, chunk: Value) -> Vec<L
                     .with_thinking(thinking)
                     .with_usage(state.usage),
             );
+        } else if let Some(signature) = part_signature {
+            state.thinking_signature = Some(signature);
         }
     }
 
@@ -849,6 +848,36 @@ mod tests {
         let closing = finish_google_stream(&mut state);
         assert_eq!(closing[0].event_type, LLMStreamEventType::TextEnd);
         assert_eq!(closing[0].usage.unwrap().total_tokens, 3);
+    }
+
+    #[test]
+    fn stream_tool_calls_use_the_fallback_signature_once() {
+        let mut state = GoogleStreamState::default();
+        accumulate_google_chunk(
+            &mut state,
+            json!({"candidates": [{"content": {"parts": [
+                {"thought": true, "text": "plan", "thoughtSignature": "fallback"}
+            ]}}]}),
+        );
+        let events = accumulate_google_chunk(
+            &mut state,
+            json!({"candidates": [{"content": {"parts": [
+                {"functionCall": {"name": "first"}, "thoughtSignature": "explicit"},
+                {"functionCall": {"name": "second"}},
+                {"functionCall": {"name": "third"}},
+                {"functionCall": {"name": "fourth"}, "thoughtSignature": "another"},
+                {"functionCall": {"name": "fifth"}}
+            ]}}]}),
+        );
+        let signatures: Vec<_> = events
+            .iter()
+            .filter(|event| event.event_type == LLMStreamEventType::ToolCall)
+            .map(|event| event.thinking.as_ref().and_then(|t| t.signature.as_deref()))
+            .collect();
+        assert_eq!(
+            signatures,
+            [Some("explicit"), Some("fallback"), None, Some("another"), None]
+        );
     }
 
     #[test]

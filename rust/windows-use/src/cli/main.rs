@@ -342,7 +342,10 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
-        let _ = runtime.block_on(agent.invoke(&task));
+        let result = runtime.block_on(agent.invoke(&task));
+        if let Some(error) = result.error {
+            eprintln!("Error: {error}");
+        }
     }
 
     if let Some(instance) = stt.as_mut() {
