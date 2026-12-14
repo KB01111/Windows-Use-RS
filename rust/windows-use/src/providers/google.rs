@@ -309,7 +309,7 @@ impl ChatGoogle {
         let parts = response_parts(response);
 
         for part in &parts {
-            if let Some(function_call) = part.get("function_call") {
+            if let Some(function_call) = part_function_call(part) {
                 let thinking_content = extract_thinking(&parts);
                 let signature = extract_signature(&parts);
                 let thinking = Thinking::from_parts(thinking_content, signature);
@@ -475,14 +475,25 @@ fn extract_thinking(parts: &[Value]) -> Option<String> {
     }
 }
 
-/// The `thought_signature` of the first function-call part.
+fn part_function_call(part: &Value) -> Option<&Value> {
+    part.get("functionCall")
+        .or_else(|| part.get("function_call"))
+}
+
+fn part_thought_signature(part: &Value) -> Option<String> {
+    part.get("thoughtSignature")
+        .or_else(|| part.get("thought_signature"))
+        .and_then(Value::as_str)
+        .filter(|signature| !signature.is_empty())
+        .map(str::to_string)
+}
+
+/// The `thoughtSignature` / `thought_signature` of the first function-call part.
 fn extract_signature(parts: &[Value]) -> Option<String> {
     for part in parts {
-        if part.get("function_call").is_some() {
-            if let Some(signature) = part.get("thought_signature").and_then(Value::as_str) {
-                if !signature.is_empty() {
-                    return Some(signature.to_string());
-                }
+        if part_function_call(part).is_some() {
+            if let Some(signature) = part_thought_signature(part) {
+                return Some(signature);
             }
         }
     }
@@ -514,6 +525,8 @@ pub fn parse_google_usage(usage: Option<&Value>) -> TokenUsage {
 pub struct GoogleStreamState {
     text_started: bool,
     think_started: bool,
+    thinking_parts: Vec<String>,
+    thinking_signature: Option<String>,
     usage: Option<TokenUsage>,
 }
 
@@ -526,6 +539,10 @@ fn accumulate_google_chunk(state: &mut GoogleStreamState, chunk: Value) -> Vec<L
 
     let parts = response_parts(&chunk);
     for part in &parts {
+        if let Some(signature) = part_thought_signature(part) {
+            state.thinking_signature = Some(signature);
+        }
+
         // Thinking parts stream before the answer.
         if part.get("thought").and_then(Value::as_bool).unwrap_or(false) {
             if let Some(text) = part.get("text").and_then(Value::as_str) {
@@ -534,16 +551,25 @@ fn accumulate_google_chunk(state: &mut GoogleStreamState, chunk: Value) -> Vec<L
                         state.think_started = true;
                         events.push(LLMStreamEvent::think_start());
                     }
+                    state.thinking_parts.push(text.to_string());
                     events.push(LLMStreamEvent::think_delta(text));
                 }
             }
         }
 
-        if let Some(function_call) = part.get("function_call") {
+        if let Some(function_call) = part_function_call(part) {
             if state.think_started {
                 state.think_started = false;
                 events.push(LLMStreamEvent::think_end());
             }
+            let thinking_content = if state.thinking_parts.is_empty() {
+                None
+            } else {
+                Some(state.thinking_parts.concat())
+            };
+            let signature =
+                part_thought_signature(part).or_else(|| state.thinking_signature.clone());
+            let thinking = Thinking::from_parts(thinking_content, signature);
             events.push(
                 LLMStreamEvent::new(LLMStreamEventType::ToolCall)
                     .with_tool_call(ToolCall {
@@ -559,6 +585,7 @@ fn accumulate_google_chunk(state: &mut GoogleStreamState, chunk: Value) -> Vec<L
                             .cloned()
                             .unwrap_or_default(),
                     })
+                    .with_thinking(thinking)
                     .with_usage(state.usage),
             );
         }
@@ -829,5 +856,102 @@ mod tests {
         let id = generated_call_id();
         assert!(id.starts_with("call_"));
         assert_eq!(id.len(), 13);
+    }
+
+    #[test]
+    fn camel_case_function_call_and_signature_parse_into_tool_call_events() {
+        let provider = provider();
+        let event = provider.parse_response(&json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {"thought": true, "text": "let me think"},
+                        {
+                            "functionCall": {"name": "click", "args": {"x": 12, "y": 34}},
+                            "thoughtSignature": "camel_sig_123"
+                        }
+                    ]
+                }
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 10,
+                "candidatesTokenCount": 4,
+                "totalTokenCount": 16,
+                "thoughtsTokenCount": 2
+            }
+        }));
+        assert!(event.is_tool_call());
+        let tool_call = event.tool_call.unwrap();
+        assert!(tool_call.id.starts_with("call_"));
+        assert_eq!(tool_call.name, "click");
+        assert_eq!(tool_call.params.get("x"), Some(&json!(12)));
+        assert_eq!(tool_call.params.get("y"), Some(&json!(34)));
+        let thinking = event.thinking.unwrap();
+        assert_eq!(thinking.content.as_deref(), Some("let me think"));
+        assert_eq!(thinking.signature.as_deref(), Some("camel_sig_123"));
+        assert_eq!(event.usage.prompt_tokens, 10);
+        assert_eq!(event.usage.thinking_tokens, 2);
+    }
+
+    #[test]
+    fn stream_chunks_camel_case_function_call_attaches_thinking_and_signature() {
+        let mut state = GoogleStreamState::default();
+        let think_events = accumulate_google_chunk(
+            &mut state,
+            json!({"candidates": [{"content": {"parts": [{"thought": true, "text": "plan "}]}}]}),
+        );
+        assert_eq!(think_events[0].event_type, LLMStreamEventType::ThinkStart);
+        assert_eq!(think_events[1].event_type, LLMStreamEventType::ThinkDelta);
+
+        let tool_events = accumulate_google_chunk(
+            &mut state,
+            json!({
+                "candidates": [{"content": {"parts": [
+                    {"thought": true, "text": "step 1"},
+                    {
+                        "functionCall": {"name": "type_text", "args": {"text": "hi"}},
+                        "thoughtSignature": "stream_sig_456"
+                    }
+                ]}}],
+                "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 5, "totalTokenCount": 8}
+            }),
+        );
+        let kinds: Vec<LLMStreamEventType> = tool_events.iter().map(|e| e.event_type).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                LLMStreamEventType::ThinkDelta,
+                LLMStreamEventType::ThinkEnd,
+                LLMStreamEventType::ToolCall
+            ]
+        );
+        let tc_event = &tool_events[2];
+        let tool_call = tc_event.tool_call.as_ref().unwrap();
+        assert_eq!(tool_call.name, "type_text");
+        assert_eq!(tool_call.params.get("text"), Some(&json!("hi")));
+        let thinking = tc_event.thinking.as_ref().unwrap();
+        assert_eq!(thinking.content.as_deref(), Some("plan step 1"));
+        assert_eq!(thinking.signature.as_deref(), Some("stream_sig_456"));
+        assert_eq!(tc_event.usage.unwrap().total_tokens, 8);
+    }
+
+    #[test]
+    fn stream_chunks_camel_case_function_call_signature_without_thought_text() {
+        let mut state = GoogleStreamState::default();
+        let events = accumulate_google_chunk(
+            &mut state,
+            json!({
+                "candidates": [{"content": {"parts": [{
+                    "functionCall": {"name": "wait", "args": {}},
+                    "thoughtSignature": "sig_only"
+                }]}}]
+            }),
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, LLMStreamEventType::ToolCall);
+        let thinking = events[0].thinking.as_ref().unwrap();
+        assert!(thinking.content.is_none());
+        assert_eq!(thinking.signature.as_deref(), Some("sig_only"));
     }
 }

@@ -423,7 +423,7 @@ impl VirtualDesktopManager {
         let Ok(hstring) = hstring_new(new_name) else {
             return;
         };
-        let raw = hstring.as_ptr() as *mut std::ffi::c_void;
+        let raw: *mut std::ffi::c_void = unsafe { std::mem::transmute_copy(&hstring) };
         unsafe {
             let set_name: SetNameFn = internal.call(self.set_name_slot());
             let status = set_name(internal.pointer, target_desktop.pointer, raw);
@@ -891,5 +891,15 @@ mod tests {
     fn non_guid_names_are_not_parsed() {
         assert!(parse_guid("Desktop 1").is_none());
         assert!(parse_guid("Work").is_none());
+    }
+
+    #[test]
+    fn hstring_layout_and_roundtrip() {
+        assert_eq!(
+            std::mem::size_of::<windows::core::HSTRING>(),
+            std::mem::size_of::<*mut std::ffi::c_void>()
+        );
+        let hstring = hstring_new("Work Desktop").expect("hstring_new");
+        assert_eq!(hstring.to_string(), "Work Desktop");
     }
 }

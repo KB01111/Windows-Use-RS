@@ -48,16 +48,16 @@ pub fn scroll_pattern_metadata(element: &ElementHandle) -> CachedScrollInfo {
 
     if let Ok(scroll) = unsafe { element.element.GetCachedPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId) } {
         unsafe {
-            let horizontally = scroll.CurrentHorizontallyScrollable().unwrap_or_default();
-            let vertically = scroll.CurrentVerticallyScrollable().unwrap_or_default();
+            let horizontally = scroll.CachedHorizontallyScrollable().unwrap_or_default();
+            let vertically = scroll.CachedVerticallyScrollable().unwrap_or_default();
             info.horizontally_scrollable = horizontally.as_bool();
             info.vertically_scrollable = vertically.as_bool();
             if info.horizontally_scrollable {
                 info.horizontally_percent =
-                    scroll.CurrentHorizontalScrollPercent().unwrap_or_default();
+                    scroll.CachedHorizontalScrollPercent().unwrap_or_default();
             }
             if info.vertically_scrollable {
-                info.vertically_percent = scroll.CurrentVerticalScrollPercent().unwrap_or_default();
+                info.vertically_percent = scroll.CachedVerticalScrollPercent().unwrap_or_default();
             }
         }
         return info;
@@ -205,7 +205,22 @@ pub fn selection_info(element: &ElementHandle) -> SelectionInfo {
         }
     }
 
-    let _ = UIA_SelectionSelectionPropertyId;
+    if info.selected_names.is_empty() {
+        for selected in crate::uia::elements::cached_property_elements(
+            element,
+            UIA_SelectionSelectionPropertyId,
+        ) {
+            let snapshot = selected.cached_snapshot();
+            let name = if !snapshot.name.is_empty() {
+                snapshot.name
+            } else {
+                selected.name()
+            };
+            if !name.is_empty() {
+                info.selected_names.push(name);
+            }
+        }
+    }
     info
 }
 

@@ -149,14 +149,17 @@ pub fn normalize_provider(name: &str) -> String {
     }
 }
 
+type TtsCallback = Box<dyn Fn(&str) + Send + Sync>;
+
 /// Builds the TTS callback used when speech output is configured.
 fn make_tts_callback(
     tts_provider: &Option<Box<dyn crate::providers::TtsProvider>>,
-) -> Option<Box<dyn Fn(&str) + Send + Sync>> {
+    debug: bool,
+) -> Option<TtsCallback> {
     let provider = tts_provider.as_ref()?;
     // The provider is re-created per invocation because `Tts` owns it mutably.
     let model = provider.model().to_string();
-    let provider_name = tts_provider_name(provider);
+    let provider_name = tts_provider_name(provider.as_ref());
     Some(Box::new(move |content: &str| {
         let Some(provider) = crate::providers::speech::tts_provider(
             &provider_name,
@@ -166,7 +169,7 @@ fn make_tts_callback(
         ) else {
             return;
         };
-        let mut tts = crate::speech::service::Tts::new(Some(provider), false, 1024);
+        let mut tts = crate::speech::service::Tts::new(Some(provider), debug, 1024);
         let cleaned = strip_markdown(content);
         let generated = with_spinner("Synthesizing...", || tts.generate_audio(&cleaned));
         if generated.is_ok() {
@@ -176,7 +179,7 @@ fn make_tts_callback(
     }))
 }
 
-fn tts_provider_name(provider: &Box<dyn crate::providers::TtsProvider>) -> String {
+fn tts_provider_name(provider: &dyn crate::providers::TtsProvider) -> String {
     // The model prefix is the only stable identifier exposed by the trait; match on it.
     let model = provider.model().to_lowercase();
     if model.starts_with("tts-") {
@@ -196,7 +199,8 @@ fn tts_provider_name(provider: &Box<dyn crate::providers::TtsProvider>) -> Strin
 
 /// Runs the CLI.
 pub fn run(cli: Cli) -> anyhow::Result<()> {
-    let Some((provider, model)) = resolve_provider_model(cli.model.clone(), cli.provider.clone())
+    let Some((mut provider, mut model)) =
+        resolve_provider_model(cli.model.clone(), cli.provider.clone())
     else {
         println!("No provider configured. Run the setup wizard and try again.");
         return Ok(());
@@ -204,13 +208,13 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
 
     let mode = AgentMode::parse(&cli.mode).unwrap_or(AgentMode::Normal);
     let browser = Browser::Edge;
-    let provider_display = get_provider_display(&provider);
+    let mut provider_display = get_provider_display(&provider);
 
     let mut stt_provider = create_stt_provider();
     let mut tts_provider = create_tts_provider();
-    let mut stt = stt_provider
-        .take()
-        .map(|provider| crate::speech::service::Stt::new(Some(provider), false, 1024, 44100, 1));
+    let mut stt = stt_provider.take().map(|provider| {
+        crate::speech::service::Stt::new(Some(provider), cli.debug, 1024, 44100, 1)
+    });
     let has_stt = stt.is_some();
 
     clear_screen();
@@ -227,6 +231,7 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
             cli.use_vision,
             cli.use_annotation,
             &tts_provider,
+            cli.debug,
         )?;
         let result = {
             let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -240,11 +245,8 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    loop {
-        let Some(input) = read_line("> ") else {
-            break;
-        };
-        let task = input.trim().to_string();
+    while let Some(input) = read_line("> ") {
+        let mut task = input.trim().to_string();
         if task.is_empty() {
             continue;
         }
@@ -268,9 +270,9 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
                 run_speech_setup(false);
                 stt_provider = create_stt_provider();
                 tts_provider = create_tts_provider();
-                stt = stt_provider
-                    .take()
-                    .map(|provider| crate::speech::service::Stt::new(Some(provider), false, 1024, 44100, 1));
+                stt = stt_provider.take().map(|provider| {
+                    crate::speech::service::Stt::new(Some(provider), cli.debug, 1024, 44100, 1)
+                });
                 continue;
             }
             "voice" | "\\voice" => {
@@ -292,18 +294,28 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
                     Ok::<String, String>(text)
                 });
                 let transcribed = match transcribed {
-                    Ok(text) => text,
+                    Ok(text) => text.trim().to_string(),
                     Err(error) => {
                         println!("Voice input failed: {error}");
                         continue;
                     }
                 };
-                print!("\r> {transcribed}");
+                if transcribed.is_empty() {
+                    println!("No speech detected.");
+                    continue;
+                }
+                print!("\r> {transcribed}\n");
                 let _ = std::io::stdout().flush();
-                println!();
+                task = transcribed;
+            }
+            "llm" | "\\llm" => {
+                if let Some((new_provider, new_model)) = switch_llm() {
+                    provider = new_provider;
+                    model = new_model;
+                    provider_display = get_provider_display(&provider);
+                }
                 continue;
             }
-            "llm" | "\\llm" => continue,
             _ => {}
         }
 
@@ -325,6 +337,7 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
             cli.use_vision,
             cli.use_annotation,
             &tts_provider,
+            cli.debug,
         )?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -347,8 +360,9 @@ fn build_agent(
     use_vision: bool,
     use_annotation: bool,
     tts_provider: &Option<Box<dyn crate::providers::TtsProvider>>,
+    debug: bool,
 ) -> anyhow::Result<Agent> {
-    let subscriber = CliEventSubscriber::new(make_tts_callback(tts_provider));
+    let subscriber = CliEventSubscriber::new(make_tts_callback(tts_provider, debug));
     let mut agent = Agent::new(
         Arc::from(llm),
         mode,
@@ -360,7 +374,7 @@ fn build_agent(
         max_steps,
         3,
         Vec::new(),
-        false,
+        debug,
         false,
         false,
     )?;

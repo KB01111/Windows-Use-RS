@@ -413,6 +413,7 @@ impl Agent {
             let mut message: Option<BaseMessage> = None;
             let mut last_error: Option<String> = None;
             let mut llm_errors: Vec<Value> = Vec::new();
+            let error_count_before_llm = self.state.error_messages.len();
 
             for attempt in 0..self.state.max_consecutive_failures {
                 let mut messages = self.state.messages.clone();
@@ -421,7 +422,7 @@ impl Agent {
 
                 match self.llm.ainvoke(&messages, tools.as_slice()).await {
                     Ok(event) => {
-                        self.token_usage = event.usage.clone();
+                        self.token_usage = event.usage;
                         match event.event_type {
                             LLMEventType::ToolCall => {
                                 if let Some(call) = event.tool_call {
@@ -518,6 +519,9 @@ impl Agent {
                 return AgentResult::failed(error);
             };
 
+            // Clear temporary Text-rejection messages added during the retry loop.
+            self.state.error_messages.truncate(error_count_before_llm);
+
             // Remove the previous state message.
             self.state.messages.pop();
 
@@ -563,6 +567,7 @@ impl Agent {
             }
 
             if tool_result.is_success {
+                self.state.error_messages.clear();
                 self.state.messages.push(message);
             } else {
                 self.state.error_messages.push(message);

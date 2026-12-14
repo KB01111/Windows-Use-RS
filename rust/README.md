@@ -102,9 +102,8 @@ fuzzy matching against captured fuzzywuzzy values, SendKeys sequences against a 
 Python parser, markdownify output, message conversion for every provider, provider construction
 without network access, Fernet round-trips, and the CLI surface.
 
-`src/bin/e2e_check.rs` runs the whole agent against the live desktop with a scripted LLM: it
-captures real windows and elements, builds both prompts, validates a tool call, and completes an
-agent turn.
+`src/bin/dump_parity.rs` is the standalone binary used to dump deterministic Rust outputs for
+comparison against the Python original (see [Behavioural parity](#behavioural-parity) above).
 
 ## Feature coverage
 

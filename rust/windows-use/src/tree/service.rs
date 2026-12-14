@@ -44,6 +44,7 @@ pub struct TraversalContext {
     pub dom_interactive_nodes: Vec<TreeElementNode>,
     pub dom_informative_nodes: Vec<TextElementNode>,
     pub dom_bounding_box: Option<crate::uia::BoundingRectangle>,
+    pub dom_node: Option<ScrollElementNode>,
     dom_seen: bool,
     /// Live controls parallel to the emitted nodes, so tools can act on them.
     pub live_controls: Vec<ElementHandle>,
@@ -66,6 +67,7 @@ impl TraversalContext {
             dom_interactive_nodes: Vec::new(),
             dom_informative_nodes: Vec::new(),
             dom_bounding_box: None,
+            dom_node: None,
             dom_seen: false,
             live_controls: Vec::new(),
         }
@@ -139,6 +141,12 @@ pub fn random_point_within_bounding_box(
     use rand::Rng;
     let scaled_width = (rectangle.width() as f64 * scale_factor) as i32;
     let scaled_height = (rectangle.height() as f64 * scale_factor) as i32;
+    if scaled_width <= 0 || scaled_height <= 0 {
+        return (
+            rectangle.left + rectangle.width() / 2,
+            rectangle.top + rectangle.height() / 2,
+        );
+    }
     let scaled_left = rectangle.left + (rectangle.width() - scaled_width) / 2;
     let scaled_top = rectangle.top + (rectangle.height() - scaled_height) / 2;
     let mut rng = rand::thread_rng();
@@ -148,6 +156,54 @@ pub fn random_point_within_bounding_box(
     )
 }
 
+fn build_scroll_node(
+    snapshot: &crate::uia::CachedElement,
+    scroll: crate::uia::patterns::CachedScrollInfo,
+    window_name: &str,
+    hwnd: i64,
+) -> ScrollElementNode {
+    let rectangle = snapshot.bounding_rectangle;
+    let (x, y) = random_point_within_bounding_box(rectangle, 0.8);
+    let mut metadata = BTreeMap::new();
+    metadata.insert(
+        "has_focused".to_string(),
+        Value::Bool(snapshot.has_keyboard_focus),
+    );
+    let name = if !snapshot.name.trim().is_empty() {
+        snapshot.name.trim().to_string()
+    } else if !snapshot.automation_id.is_empty() {
+        snapshot.automation_id.clone()
+    } else if !snapshot.localized_control_type.is_empty() {
+        capitalize(&snapshot.localized_control_type)
+    } else {
+        "''".to_string()
+    };
+    let horizontal_scroll_percent = round2(if scroll.horizontally_scrollable {
+        scroll.horizontally_percent
+    } else {
+        0.0
+    });
+    let vertical_scroll_percent = round2(if scroll.vertically_scrollable {
+        scroll.vertically_percent
+    } else {
+        0.0
+    });
+    ScrollElementNode {
+        name,
+        control_type: title_case(&snapshot.localized_control_type),
+        window_name: window_name.to_string(),
+        bounding_box: BoundingBox::from_rectangle(&rectangle),
+        center: Center { x, y },
+        horizontal_scrollable: scroll.horizontally_scrollable,
+        horizontal_scroll_percent,
+        vertical_scrollable: scroll.vertically_scrollable,
+        vertical_scroll_percent,
+        hwnd,
+        control_index: None,
+        metadata,
+    }
+}
+
 /// Tree traversal, mirroring the recursive `Tree.tree_traversal` in Python.
 #[allow(clippy::too_many_arguments)]
 pub fn tree_traversal(
@@ -155,7 +211,7 @@ pub fn tree_traversal(
     context: &mut TraversalContext,
     screen_box: crate::uia::BoundingRectangle,
     is_dom: bool,
-    is_dialog: bool,
+    _is_dialog: bool,
     depth: usize,
 ) -> UiaResult<()> {
     if depth > 64 {
@@ -174,44 +230,7 @@ pub fn tree_traversal(
     {
         let scroll = scroll_pattern_metadata(&cached);
         if scroll.vertically_scrollable {
-            let rectangle = snapshot.bounding_rectangle;
-            let (x, y) = random_point_within_bounding_box(rectangle, 0.8);
-            let mut metadata = BTreeMap::new();
-            metadata.insert(
-                "has_focused".to_string(),
-                Value::Bool(snapshot.has_keyboard_focus),
-            );
-            let name = if !snapshot.name.trim().is_empty() {
-                snapshot.name.trim().to_string()
-            } else if !snapshot.automation_id.is_empty() {
-                snapshot.automation_id.clone()
-            } else if !snapshot.localized_control_type.is_empty() {
-                capitalize(&snapshot.localized_control_type)
-            } else {
-                "''".to_string()
-            };
-            let scrollable = ScrollElementNode {
-                name,
-                control_type: title_case(&snapshot.localized_control_type),
-                window_name: context.window_name.clone(),
-                bounding_box: BoundingBox::from_rectangle(&rectangle),
-                center: Center { x, y },
-                horizontal_scrollable: scroll.horizontally_scrollable,
-                horizontal_scroll_percent: round2(if scroll.horizontally_scrollable {
-                    scroll.horizontally_percent
-                } else {
-                    0.0
-                }),
-                vertical_scrollable: scroll.vertically_scrollable,
-                vertical_scroll_percent: round2(if scroll.vertically_scrollable {
-                    scroll.vertically_percent
-                } else {
-                    0.0
-                }),
-                hwnd: context.hwnd,
-                control_index: None,
-                metadata,
-            };
+            let scrollable = build_scroll_node(&snapshot, scroll, &context.window_name, context.hwnd);
             context.push_scrollable(scrollable, cached.clone());
         }
     }
@@ -354,7 +373,7 @@ pub fn tree_traversal(
                     let selection = selection_info(&cached);
                     if let Some(can_select_multiple) = selection.can_select_multiple {
                         metadata.insert(
-                            "is_selection_required".to_string(),
+                            "can_select_multiple".to_string(),
                             Value::Bool(can_select_multiple),
                         );
                     }
@@ -453,10 +472,20 @@ pub fn tree_traversal(
     for child in iter {
         let child_snapshot = child.cached_snapshot();
         if context.is_browser && child_snapshot.automation_id == "RootWebArea" {
-            let rectangle = child_snapshot.bounding_rectangle;
+            let cached_dom = child.build_cached().unwrap_or_else(|_| child.clone());
+            let dom_snapshot = cached_dom.cached_snapshot();
+            let rectangle = dom_snapshot.bounding_rectangle;
+            let scroll = scroll_pattern_metadata(&cached_dom);
+            let mut dom_node =
+                build_scroll_node(&dom_snapshot, scroll, &context.window_name, context.hwnd);
+            dom_node.metadata.insert(
+                "vertical_scroll_percent".to_string(),
+                json_number(dom_node.vertical_scroll_percent),
+            );
+            context.dom_node = Some(dom_node);
             context.dom_bounding_box = Some(rectangle);
             context.dom_seen = true;
-            tree_traversal(child, context, screen_box, true, is_dialog, depth + 1)?;
+            tree_traversal(child, context, screen_box, true, _is_dialog, depth + 1)?;
         } else if child_snapshot.control_type == control_types::WINDOW {
             if !child_snapshot.is_offscreen {
                 if is_dom {
@@ -473,7 +502,7 @@ pub fn tree_traversal(
             }
             tree_traversal(child, context, screen_box, is_dom, true, depth + 1)?;
         } else {
-            tree_traversal(child, context, screen_box, is_dom, is_dialog, depth + 1)?;
+            tree_traversal(child, context, screen_box, is_dom, _is_dialog, depth + 1)?;
         }
     }
 
@@ -531,15 +560,31 @@ pub fn capitalize(text: &str) -> String {
     }
 }
 
-/// Captures the tree for one window, retrying like the Python `get_nodes`.
-pub fn get_nodes(
+/// Node collections returned by [`get_nodes`].
+pub type WindowNodes = (
+    Vec<TreeElementNode>,
+    Vec<ScrollElementNode>,
+    Vec<TextElementNode>,
+    Vec<ElementHandle>,
+);
+
+/// Captured nodes for a single window, including an optional browser DOM scroll node.
+pub struct WindowNodesWithDom {
+    pub interactive_nodes: Vec<TreeElementNode>,
+    pub scrollable_nodes: Vec<ScrollElementNode>,
+    pub dom_informative_nodes: Vec<TextElementNode>,
+    pub live_controls: Vec<ElementHandle>,
+    pub dom_node: Option<ScrollElementNode>,
+}
+
+/// Captures the tree and optional DOM scroll node for one window.
+pub fn get_nodes_with_dom(
     automation: &crate::uia::UiAutomation,
     handle: i64,
     is_browser: bool,
     screen_box: crate::uia::BoundingRectangle,
     wait_time: f64,
-) -> UiaResult<(Vec<TreeElementNode>, Vec<ScrollElementNode>, Vec<TextElementNode>, Vec<ElementHandle>)>
-{
+) -> UiaResult<WindowNodesWithDom> {
     if wait_time > 0.0 {
         sleep(Duration::from_secs_f64(wait_time));
     }
@@ -554,11 +599,29 @@ pub fn get_nodes(
 
     let mut interactive = context.interactive_nodes;
     interactive.extend(context.dom_interactive_nodes);
+    Ok(WindowNodesWithDom {
+        interactive_nodes: interactive,
+        scrollable_nodes: context.scrollable_nodes,
+        dom_informative_nodes: context.dom_informative_nodes,
+        live_controls: context.live_controls,
+        dom_node: context.dom_node,
+    })
+}
+
+/// Captures the tree for one window, retrying like the Python `get_nodes`.
+pub fn get_nodes(
+    automation: &crate::uia::UiAutomation,
+    handle: i64,
+    is_browser: bool,
+    screen_box: crate::uia::BoundingRectangle,
+    wait_time: f64,
+) -> UiaResult<WindowNodes> {
+    let result = get_nodes_with_dom(automation, handle, is_browser, screen_box, wait_time)?;
     Ok((
-        interactive,
-        context.scrollable_nodes,
-        context.dom_informative_nodes,
-        context.live_controls,
+        result.interactive_nodes,
+        result.scrollable_nodes,
+        result.dom_informative_nodes,
+        result.live_controls,
     ))
 }
 
@@ -614,26 +677,34 @@ pub fn capture_tree_state(
             } else {
                 0.0
             };
-            match get_nodes(automation, handle, is_browser_flag, screen_box, wait_time) {
-                Ok((mut elements, mut scrolls, mut infos, mut controls)) => {
+            match get_nodes_with_dom(automation, handle, is_browser_flag, screen_box, wait_time) {
+                Ok(mut window) => {
                     // Offsets keep control indices valid after merging windows.
                     let base = live_controls.len();
                     if base > 0 {
-                        for node in elements.iter_mut() {
+                        for node in window.interactive_nodes.iter_mut() {
                             if let Some(index) = node.control_index.as_mut() {
                                 *index += base;
                             }
                         }
-                        for node in scrolls.iter_mut() {
+                        for node in window.scrollable_nodes.iter_mut() {
+                            if let Some(index) = node.control_index.as_mut() {
+                                *index += base;
+                            }
+                        }
+                        if let Some(node) = window.dom_node.as_mut() {
                             if let Some(index) = node.control_index.as_mut() {
                                 *index += base;
                             }
                         }
                     }
-                    interactive_nodes.append(&mut elements);
-                    scrollable_nodes.append(&mut scrolls);
-                    dom_informative_nodes.append(&mut infos);
-                    live_controls.append(&mut controls);
+                    interactive_nodes.append(&mut window.interactive_nodes);
+                    scrollable_nodes.append(&mut window.scrollable_nodes);
+                    dom_informative_nodes.append(&mut window.dom_informative_nodes);
+                    live_controls.append(&mut window.live_controls);
+                    if let Some(window_dom_node) = window.dom_node {
+                        dom_node = Some(window_dom_node);
+                    }
                     break;
                 }
                 Err(error) if error.dead_element => break,
@@ -744,5 +815,19 @@ mod tests {
     fn rounding_keeps_two_decimals() {
         assert_eq!(round2(12.3456), 12.35);
         assert_eq!(round2(100.0), 100.0);
+    }
+
+    #[test]
+    fn random_point_guards_non_positive_boxes() {
+        let zero_box = crate::uia::BoundingRectangle { left: 10, top: 20, right: 10, bottom: 20 };
+        assert_eq!(random_point_within_bounding_box(zero_box, 0.8), (10, 20));
+
+        let inverted_box = crate::uia::BoundingRectangle { left: 20, top: 30, right: 10, bottom: 10 };
+        assert_eq!(random_point_within_bounding_box(inverted_box, 0.8), (15, 20));
+
+        let valid_box = crate::uia::BoundingRectangle { left: 0, top: 0, right: 100, bottom: 100 };
+        let (x, y) = random_point_within_bounding_box(valid_box, 0.8);
+        assert!((10..=90).contains(&x));
+        assert!((10..=90).contains(&y));
     }
 }
