@@ -1045,7 +1045,15 @@ fn execute_memory(args: &Map<String, Value>) -> Result<String, String> {
                     } else {
                         format!("{content}\n")
                     };
-                    lines.insert(line_number as usize, insert);
+                    let index = line_number as usize;
+                    if index > 0 {
+                        if let Some(previous) = lines.get_mut(index - 1) {
+                            if !previous.is_empty() && !previous.ends_with('\n') {
+                                previous.push('\n');
+                            }
+                        }
+                    }
+                    lines.insert(index, insert);
                     std::fs::write(&file_path, lines.concat()).map_err(|error| error.to_string())?;
                     Ok(format!("{name} updated: inserted content at line {line_number}."))
                 }

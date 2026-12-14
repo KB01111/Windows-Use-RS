@@ -292,7 +292,26 @@ fn matches_type(schema: &Value, value: &Value) -> bool {
                     "string" => item.is_string(),
                     "boolean" => item.is_boolean(),
                     "object" => item.is_object(),
-                    "array" => item.is_array(),
+                    "array" => {
+                        if !item.is_array() {
+                            false
+                        } else {
+                            let nested_type = schema
+                                .get("items")
+                                .and_then(|items| items.get("items"))
+                                .and_then(|nested| nested.get("type"))
+                                .and_then(Value::as_str);
+                            match nested_type {
+                                Some("integer") => item.as_array().is_some_and(|children| {
+                                    children.iter().all(|child| child.is_i64())
+                                }),
+                                Some("number") => item.as_array().is_some_and(|children| {
+                                    children.iter().all(|child| child.is_number())
+                                }),
+                                _ => true,
+                            }
+                        }
+                    }
                     _ => true,
                 })
             } else {
@@ -407,6 +426,30 @@ mod tests {
                 vec!["value:Input should be a valid string".to_string()]
             );
         }
+    }
+
+    #[test]
+    fn nested_coordinate_arrays_validate_their_pairs() {
+        let specs = [ParamSpec::array_of_arrays(
+            "elements",
+            "coordinate pairs",
+            json!({"type": "integer"}),
+        )];
+
+        let valid = Map::from_iter([(
+            "elements".to_string(),
+            json!([[640, 360], [800, 400]]),
+        )]);
+        assert!(validate_params(&specs, &valid).is_empty());
+
+        let malformed = Map::from_iter([(
+            "elements".to_string(),
+            json!([[640, 360], [100, "oops"]]),
+        )]);
+        assert_eq!(
+            validate_params(&specs, &malformed),
+            vec!["elements:Input should be a valid list".to_string()]
+        );
     }
 
     #[test]

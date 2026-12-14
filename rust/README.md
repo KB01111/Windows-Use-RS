@@ -83,12 +83,12 @@ Rust crate. The comparison reports **no differences** for:
 - HTML→Markdown conversion (`===` h1 underlines, `*`/`+` list markers, hard breaks)
 - prompt templating, markdown stripping, tool-name formatting, loop-guard warnings
 
-Regenerate and re-check at any time:
+Regenerate and re-check at any time, from the repository root:
 
 ```powershell
-.\.refenv\Scripts\python.exe parity_regen.py      # Python side → parity_python.json
-cargo run --bin dump_parity -- parity_rust.json    # Rust side
-.\.refenv\Scripts\python.exe parity_compare.py     # diff
+.\.refenv\Scripts\python.exe tools\parity\parity_regen.py        # Python side → parity_python.json
+cargo run --manifest-path rust/windows-use/Cargo.toml --bin dump_parity -- parity_rust.json  # Rust side → parity_rust.json
+.\.refenv\Scripts\python.exe tools\parity\parity_compare.py      # diff
 ```
 
 ## Tests
