@@ -179,6 +179,15 @@ impl ChatMistral {
             if let Some(tool_call) = tool_calls.first() {
                 // Thinking may live in the content chunks of a tool-calling turn.
                 let (_, thinking) = Self::extract_content(message.get("content"));
+                if thinking.is_some() && usage.thinking_tokens == 0 {
+                    usage = TokenUsage {
+                        thinking_tokens: thinking
+                            .as_ref()
+                            .map(|thinking| (thinking.chars().count() / 4).max(1) as i64)
+                            .unwrap_or(0),
+                        ..usage
+                    };
+                }
                 let function = tool_call.get("function").cloned().unwrap_or(Value::Null);
                 let params = parse_tool_arguments(function.get("arguments"));
                 return LLMEvent::tool_call(ToolCall {
@@ -342,6 +351,7 @@ mod tests {
             event.thinking.and_then(|t| t.content).as_deref(),
             Some("think first")
         );
+        assert!(event.usage.thinking_tokens >= 1);
     }
 
     #[test]
